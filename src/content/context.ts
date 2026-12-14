@@ -108,5 +108,16 @@ export function extractArticleSnapshot(): { title: string; faviconUrl: string | 
   const href = iconLink?.getAttribute("href");
   const faviconUrl = href ? new URL(href, location.href).href : null;
 
-  return { title: document.title, faviconUrl, text };
+  return { title: getArticleTitle(), faviconUrl, text };
+}
+
+// The page's own name for itself, without the "| Site Name" suffix most tab
+// titles carry: citation_title (scholarly pages: arXiv abstracts, journals),
+// then og:title, then document.title.
+function getArticleTitle(): string {
+  for (const selector of ['meta[name="citation_title"]', 'meta[property="og:title"]']) {
+    const content = document.querySelector<HTMLMetaElement>(selector)?.content?.trim();
+    if (content) return content.replace(/\s+/g, " ");
+  }
+  return document.title;
 }
