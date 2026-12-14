@@ -135,6 +135,44 @@ function requestLlmOutline(candidates, timeoutMs = 20000) {
   });
 }
 
+// --- arXiv ID detection ("Copy link to arXiv" in the ⋮ menu) ---
+// New-style ids (2301.12345) and old-style ones (hep-th/9901001, math.GT/0309136).
+// The version suffix is dropped so the link opens the paper's latest version.
+const ARXIV_ID = "(\\d{4}\\.\\d{4,5}|[a-z-]+(?:\\.[A-Z]{2})?\\/\\d{7})(?:v\\d+)?";
+const ARXIV_URL_RE = new RegExp("arxiv\\.org\\/(?:abs|pdf)\\/" + ARXIV_ID, "i");
+// Text scan requires the "arXiv:" prefix (the margin stamp arXiv adds to page 1)
+// so ordinary decimals like 1234.5678 never match.
+const ARXIV_TEXT_RE = new RegExp("arXiv:\\s*" + ARXIV_ID, "i");
+
+function arxivIdFromUrl(url) {
+  const m = url && url.match(ARXIV_URL_RE);
+  return m ? m[1] : null;
+}
+
+function arxivIdFromText(text) {
+  const m = text.match(ARXIV_TEXT_RE);
+  return m ? m[1] : null;
+}
+
+// Copies text; falls back to execCommand when the Clipboard API is blocked
+// (an embedded viewer inside a host page's iframe, under its permissions policy).
+async function copyToClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  }
+}
+
 (async function () {
   const params = new URLSearchParams(location.search);
   let pdfUrl = params.get("file");
@@ -168,6 +206,8 @@ function requestLlmOutline(candidates, timeoutMs = 20000) {
   const outlinePaneEl = document.getElementById("outline-pane");
   const moreBtnEl = document.getElementById("more-btn");
   const moreMenuEl = document.getElementById("more-menu");
+  const copyArxivBtn = document.getElementById("copy-arxiv");
+  const copyArxivDivider = document.getElementById("copy-arxiv-divider");
   const fitWidthBtn = document.getElementById("fit-width");
   const prevPageBtn = document.getElementById("prev-page");
   const nextPageBtn = document.getElementById("next-page");
@@ -386,6 +426,27 @@ function requestLlmOutline(candidates, timeoutMs = 20000) {
     // Build sidebar content in parallel; they don't block viewer interaction
     buildThumbnailPane();
     initOutline();
+    detectArxivLink();
+  }
+
+  // --- arXiv link: the URL first (free), else the page 1–2 text (the stamp) ---
+  let arxivUrl = null;
+  async function detectArxivLink() {
+    arxivUrl = null;
+    copyArxivBtn.hidden = copyArxivDivider.hidden = true;
+    let id = libraryId ? null : arxivIdFromUrl(pdfUrl);
+    try {
+      for (let i = 1; !id && i <= Math.min(2, pdf.numPages); i++) {
+        const content = await (await pdf.getPage(i)).getTextContent();
+        id = arxivIdFromText(content.items.map((it) => it.str).join(" "));
+      }
+    } catch {
+      // Text extraction failing just means no arXiv button.
+    }
+    if (!id) return;
+    arxivUrl = "https://arxiv.org/abs/" + id;
+    copyArxivBtn.title = arxivUrl;
+    copyArxivBtn.hidden = copyArxivDivider.hidden = false;
   }
 
   // --- Page tracking ---
@@ -1343,6 +1404,14 @@ function requestLlmOutline(candidates, timeoutMs = 20000) {
     } else if (btn.id === "reset-zoom") {
       resetZoom();
       moreMenuEl.hidden = true;
+    } else if (btn.id === "copy-arxiv" && arxivUrl) {
+      copyToClipboard(arxivUrl).then((ok) => {
+        btn.textContent = ok ? "Copied!" : "Couldn't copy";
+        setTimeout(() => {
+          btn.textContent = "Copy link to arXiv";
+          moreMenuEl.hidden = true;
+        }, 1500);
+      });
     }
   });
 
