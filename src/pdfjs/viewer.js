@@ -68,6 +68,20 @@ async function addLibraryItem(item) {
   }
 }
 
+async function renameLibraryItem(id, title) {
+  try {
+    const db = await openLibraryDb();
+    const store = db.transaction("items", "readwrite").objectStore("items");
+    const item = await idbRequest(store.get(id));
+    if (!item) return false;
+    item.title = title;
+    await idbRequest(store.put(item));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // --- Persistent LLM-outline cache — keyed the same way as the session-scoped
 // heuristic schema cache (libraryId||pdfUrl), but lives in IndexedDB so a
 // previously-opened PDF never re-triggers the LLM, even in a new session.
@@ -157,6 +171,71 @@ function arxivIdFromText(text) {
   return m ? m[1] : null;
 }
 
+// --- Paper title detection (tab title + Library item names) ---
+// Metadata titles are often empty or tool junk, so they're filtered first.
+function isUsablePdfTitle(title, filename) {
+  if (!title) return false;
+  const t = title.trim();
+  if (t.length < 4 || !/\p{L}/u.test(t)) return false;
+  if (filename && t.toLowerCase() === filename.toLowerCase()) return false;
+  if (/^(untitled|document\d*|title|slide \d+)$/i.test(t)) return false;
+  if (/^microsoft (word|powerpoint|excel)\b/i.test(t)) return false;
+  if (/\.(pdf|docx?|pptx?|tex|dvi|ps|indd)$/i.test(t)) return false;
+  return true;
+}
+
+// The biggest-font text in the top 60% of page 1, in reading order. Rotated
+// text (arXiv's margin stamp) is skipped, and the run must be clearly larger
+// than the page's typical text, otherwise there's no visible title.
+async function titleFromFirstPage(pdf) {
+  const page = await pdf.getPage(1);
+  const [, y0, , y1] = page.view;
+  const content = await page.getTextContent();
+  const items = content.items
+    .filter((it) => it.str && it.str.trim() && Math.abs(it.transform[1]) < 0.01 && Math.abs(it.transform[2]) < 0.01)
+    .map((it) => ({
+      str: it.str,
+      size: Math.abs(it.transform[3]),
+      x: it.transform[4],
+      y: it.transform[5],
+      width: it.width,
+    }));
+  if (items.length === 0) return null;
+  const sizes = items.map((it) => it.size).sort((a, b) => a - b);
+  const median = sizes[Math.floor(sizes.length / 2)];
+  const top = items.filter((it) => (it.y - y0) / (y1 - y0) > 0.4);
+  if (top.length === 0) return null;
+  const max = Math.max(...top.map((it) => it.size));
+  if (max < median * 1.2) return null;
+  const run = top
+    .filter((it) => it.size >= max * 0.95)
+    .sort((a, b) => (Math.abs(a.y - b.y) > max * 0.5 ? b.y - a.y : a.x - b.x));
+  let text = "";
+  let prev = null;
+  for (const it of run) {
+    // Same line and touching → no space (some PDFs split words into pieces).
+    const touching = prev && Math.abs(prev.y - it.y) <= max * 0.5 && it.x - (prev.x + prev.width) < max * 0.15;
+    text += (prev && !touching ? " " : "") + it.str;
+    prev = it;
+  }
+  text = text.replace(/\s+/g, " ").trim().slice(0, 200);
+  return /\p{L}/u.test(text) && text.length >= 4 ? text : null;
+}
+
+// Metadata title if usable, else the page-1 heuristic, else the filename.
+async function detectPdfTitle(pdf, filename) {
+  try {
+    const { info, metadata } = await pdf.getMetadata();
+    const candidate = (metadata && metadata.get("dc:title")) || (info && info.Title);
+    if (isUsablePdfTitle(candidate, filename)) return candidate.trim().replace(/\s+/g, " ");
+  } catch {}
+  try {
+    const fromPage = await titleFromFirstPage(pdf);
+    if (fromPage) return fromPage;
+  } catch {}
+  return filename;
+}
+
 // Copies text; falls back to execCommand when the Clipboard API is blocked
 // (an embedded viewer inside a host page's iframe, under its permissions policy).
 async function copyToClipboard(text) {
@@ -220,6 +299,8 @@ async function copyToClipboard(text) {
   const downloadBtn = document.getElementById("download-btn");
   const printBtn = document.getElementById("print-btn");
   const addLibraryBtn = document.getElementById("add-library-btn");
+  // Resolves to the detected paper title once the PDF has loaded (see loadPdf).
+  let titlePromise = null;
 
   if (!pdfUrl) {
     loadingEl.hidden = true;
@@ -261,7 +342,7 @@ async function copyToClipboard(text) {
           type: "pdf",
           sourceKind: "public",
           url: pdfUrl,
-          title: document.title,
+          title: titlePromise ? await titlePromise : document.title,
           faviconUrl: null,
           snapshotText: null,
           pdfBytes: null,
@@ -430,6 +511,23 @@ async function copyToClipboard(text) {
     buildThumbnailPane();
     initOutline();
     detectArxivLink();
+    titlePromise = detectPdfTitle(pdf, filename);
+    applyPdfTitle(filename);
+  }
+
+  // Tab and toolbar show the paper's title (the filename stays as the
+  // toolbar tooltip and the download name). Saving to the Library uses
+  // document.title / tab.title, so every save path gets the real title.
+  async function applyPdfTitle(filename) {
+    const title = await titlePromise;
+    document.title = title;
+    filenameEl.textContent = title;
+    filenameEl.title = filename;
+    // An upload still named after its file (the popup can't read PDFs) takes
+    // the detected title once; a name the user chose never ends in .pdf here.
+    if (libraryId && title !== filename && /\.pdf$/i.test(libraryFilename || "")) {
+      if (await renameLibraryItem(libraryId, title)) libraryFilename = title;
+    }
   }
 
   // --- arXiv link: the URL first (free), else the page 1–2 text (the stamp) ---
