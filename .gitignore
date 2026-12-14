@@ -10,3 +10,5 @@ CLAUDE.md
 
 # environment variables
 .env
+# extension signing key (pins the extension ID)
+.keys/
