@@ -3,7 +3,11 @@ import { MSG_GET_ARTICLE_SNAPSHOT, type ArticleSnapshotResponse, type GetArticle
 import { getOriginalPdfUrlFromViewerUrl } from "./pdf-viewer-url";
 
 const DB_NAME = "synon-library";
-const DB_VERSION = 2;
+// Must stay in lockstep with src/pdfjs/viewer.js's inline openLibraryDb.
+// v3 adds the `tombstones` store (local deletes awaiting sync, used by the
+// accounts-sync branch). Never lower this: IndexedDB refuses to open a
+// database at a lower version than it's already at.
+const DB_VERSION = 3;
 const ITEMS_STORE = "items";
 const FOLDERS_STORE = "folders";
 const OUTLINE_CACHE_STORE = "outlineCache";
@@ -27,6 +31,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(OUTLINE_CACHE_STORE)) {
         db.createObjectStore(OUTLINE_CACHE_STORE, { keyPath: "pdfKey" });
+      }
+      if (!db.objectStoreNames.contains("tombstones")) {
+        db.createObjectStore("tombstones", { keyPath: "id" });
       }
     };
 

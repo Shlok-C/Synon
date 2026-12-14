@@ -15,7 +15,7 @@ function openLibraryDb() {
   // Version must stay in lockstep with src/shared/library-db.ts's DB_VERSION —
   // IndexedDB versioning is global per database name, not per caller, so a
   // mismatch throws a VersionError in whichever context opens second.
-  const req = indexedDB.open("synon-library", 2);
+  const req = indexedDB.open("synon-library", 3);
   req.onupgradeneeded = () => {
     const db = req.result;
     if (!db.objectStoreNames.contains("items")) {
@@ -27,6 +27,9 @@ function openLibraryDb() {
     }
     if (!db.objectStoreNames.contains("outlineCache")) {
       db.createObjectStore("outlineCache", { keyPath: "pdfKey" });
+    }
+    if (!db.objectStoreNames.contains("tombstones")) {
+      db.createObjectStore("tombstones", { keyPath: "id" });
     }
   };
   return idbRequest(req);
