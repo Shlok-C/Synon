@@ -7,7 +7,12 @@ export interface PopupElements {
   navLabel: HTMLSpanElement;
   sourceEl: HTMLDivElement;
   sourceLinkEl: HTMLAnchorElement;
+  resizeHandles: HTMLDivElement[];
 }
+
+/** Draggable edges/corners of the card (the top edge is deliberately fixed). */
+export type ResizeEdge = "left" | "right" | "bottom" | "bottom-left" | "bottom-right";
+const RESIZE_EDGES: ResizeEdge[] = ["left", "right", "bottom", "bottom-left", "bottom-right"];
 
 export interface PopupCallbacks {
   onClose: () => void;
@@ -121,8 +126,37 @@ export function buildShadowStyles(): HTMLStyleElement {
       white-space: pre-wrap;
       word-wrap: break-word;
       flex: 1;
+      min-height: 0;
+      overflow-y: auto;
       user-select: text;
       -webkit-user-select: text;
+    }
+
+    /* Resize handles: invisible hit strips along the left/right/bottom edges
+       plus the two bottom corners. Above the content so they win the press. */
+    .synon-resize {
+      position: absolute;
+      z-index: 2;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+    .synon-resize[data-edge="left"]   { left: 0; top: 0; bottom: 12px; width: 6px; cursor: ew-resize; }
+    .synon-resize[data-edge="right"]  { right: 0; top: 0; bottom: 12px; width: 6px; cursor: ew-resize; }
+    .synon-resize[data-edge="bottom"] { left: 12px; right: 12px; bottom: 0; height: 6px; cursor: ns-resize; }
+    .synon-resize[data-edge="bottom-left"]  { left: 0; bottom: 0; width: 12px; height: 12px; cursor: nesw-resize; }
+    .synon-resize[data-edge="bottom-right"] { right: 0; bottom: 0; width: 12px; height: 12px; cursor: nwse-resize; }
+    /* A subtle grip mark so the feature is discoverable. */
+    .synon-resize[data-edge="bottom-right"]::after {
+      content: "";
+      position: absolute;
+      right: 3px;
+      bottom: 3px;
+      width: 6px;
+      height: 6px;
+      border-right: 2px solid #ccc;
+      border-bottom: 2px solid #ccc;
+      border-bottom-right-radius: 2px;
     }
 
     .synon-body.synon-loading {
@@ -277,6 +311,15 @@ export function buildPopupDOM(
   card.appendChild(divider);
   card.appendChild(body);
   card.appendChild(source);
+
+  const resizeHandles = RESIZE_EDGES.map((edge) => {
+    const handle = document.createElement("div");
+    handle.className = "synon-resize";
+    handle.dataset.edge = edge;
+    card.appendChild(handle);
+    return handle;
+  });
+
   shadow.appendChild(card);
 
   // Wire up callbacks
@@ -313,5 +356,6 @@ export function buildPopupDOM(
     navLabel: label,
     sourceEl: source,
     sourceLinkEl: sourceLink,
+    resizeHandles,
   };
 }
