@@ -128,8 +128,13 @@ export function buildShadowStyles(): HTMLStyleElement {
       flex: 1;
       min-height: 0;
       overflow-y: auto;
+      scrollbar-width: none; /* still scrolls (wheel/trackpad), no visible bar */
       user-select: text;
       -webkit-user-select: text;
+    }
+
+    .synon-body::-webkit-scrollbar {
+      display: none;
     }
 
     /* Resize handles: invisible hit strips along the left/right/bottom edges
