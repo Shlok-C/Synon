@@ -9,6 +9,43 @@
       padding: 16px;
       font-family: system-ui, sans-serif;
     }
+    /* No visible scrollbars anywhere; wheel/trackpad scrolling still works. */
+    * { scrollbar-width: none; }
+    ::-webkit-scrollbar { display: none; }
+
+    /* User-resized popup (popup-resize.ts sets <html>'s inline size + these classes).
+       Chrome sizes the popup window to the document, so <html>'s size is the window's. */
+    html.sized-w body { width: auto; }
+    html.sized-h { overflow: hidden; }
+    html.sized-h body {
+      margin: 0;
+      padding: 24px; /* today's 8px default margin + 16px padding */
+      height: 100%;
+      box-sizing: border-box;
+      overflow-y: auto;
+    }
+    .popup-resize {
+      position: fixed;
+      z-index: 1000;
+      user-select: none;
+      touch-action: none;
+    }
+    .popup-resize[data-edge="left"]   { left: 0; top: 0; bottom: 12px; width: 6px; cursor: ew-resize; }
+    .popup-resize[data-edge="right"]  { right: 0; top: 0; bottom: 12px; width: 6px; cursor: ew-resize; }
+    .popup-resize[data-edge="bottom"] { left: 12px; right: 12px; bottom: 0; height: 6px; cursor: ns-resize; }
+    .popup-resize[data-edge="bottom-left"]  { left: 0; bottom: 0; width: 12px; height: 12px; cursor: nesw-resize; }
+    .popup-resize[data-edge="bottom-right"] { right: 0; bottom: 0; width: 12px; height: 12px; cursor: nwse-resize; }
+    .popup-resize[data-edge="bottom-right"]::after {
+      content: "";
+      position: absolute;
+      right: 3px;
+      bottom: 3px;
+      width: 6px;
+      height: 6px;
+      border-right: 2px solid #ccc;
+      border-bottom: 2px solid #ccc;
+      border-bottom-right-radius: 2px;
+    }
     .tab-switcher {
       display: flex;
       gap: 4px;
@@ -58,6 +95,9 @@
     }
     #libraryTree {
       margin-top: 12px;
+    }
+    /* Keep the default popup compact; a user-sized height shows more of the Library. */
+    html:not(.sized-h) #libraryTree {
       max-height: 320px;
       overflow-y: auto;
     }
@@ -399,6 +439,13 @@
 
     <div id="libraryTree"></div>
   </div>
+
+  <!-- Resize handles (see popup-resize.ts); the top edge is anchored to the toolbar. -->
+  <div class="popup-resize" data-edge="left"></div>
+  <div class="popup-resize" data-edge="right"></div>
+  <div class="popup-resize" data-edge="bottom"></div>
+  <div class="popup-resize" data-edge="bottom-left"></div>
+  <div class="popup-resize" data-edge="bottom-right"></div>
 
   <script src="popup.js"></script>
 </body>
