@@ -14,6 +14,7 @@ import {
 import type { LibraryItem, LibraryFolder } from "../shared/types";
 import { getViewerUrl, getViewerUrlForLocalPdf } from "../shared/pdf-viewer-url";
 import { storageGet } from "../shared/storage";
+import "./popup-resize";
 
 // --- Shared UI collapse-state (settings groups + library folder tree) ---
 const UI_STATE_KEY = "synonUiState";
