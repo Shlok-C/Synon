@@ -1,11 +1,19 @@
-function computePosition(rect: DOMRect): { left: number; top: number } {
-  const MARGIN = 8;
+const MARGIN = 8;
+const POPUP_WIDTH_EST = 360;
+
+// `width` is the card's real width once it has one (a user-resized card can be
+// much wider than the estimate); `offsetX` is the user's horizontal shift from
+// the selection's left edge (set by a left-edge resize drag).
+function computePosition(
+  rect: DOMRect,
+  width: number = POPUP_WIDTH_EST,
+  offsetX = 0
+): { left: number; top: number } {
   const GAP = 6;
   const POPUP_HEIGHT_EST = 160;
-  const POPUP_WIDTH_EST = 360;
 
   let top = rect.bottom + GAP;
-  let left = rect.left;
+  let left = rect.left + offsetX;
 
   if (top + POPUP_HEIGHT_EST > window.innerHeight - MARGIN) {
     top = rect.top - GAP - POPUP_HEIGHT_EST;
@@ -15,8 +23,8 @@ function computePosition(rect: DOMRect): { left: number; top: number } {
     top = MARGIN;
   }
 
-  if (left + POPUP_WIDTH_EST > window.innerWidth - MARGIN) {
-    left = window.innerWidth - MARGIN - POPUP_WIDTH_EST;
+  if (left + width > window.innerWidth - MARGIN) {
+    left = window.innerWidth - MARGIN - width;
   }
   if (left < MARGIN) {
     left = MARGIN;
@@ -39,16 +47,24 @@ function isRectInViewport(rect: DOMRect): boolean {
 export interface PositionTracker {
   attach(card: HTMLDivElement, range: Range): void;
   detach(): void;
-  computeInitialPosition(rect: DOMRect): { left: number; top: number };
+  computeInitialPosition(rect: DOMRect, width?: number): { left: number; top: number };
+  /** The selection's current rect, or null when not attached. */
+  anchorRect(): DOMRect | null;
+  /** Keep the card shifted horizontally by `dx` from the selection's left edge. */
+  setOffsetX(dx: number): void;
+  /** Stop repositioning while the user is dragging a resize handle. */
+  suspend(on: boolean): void;
 }
 
 export function createPositionTracker(): PositionTracker {
   let currentCard: HTMLDivElement | null = null;
   let currentRange: Range | null = null;
   let trackingRafId: number | null = null;
+  let offsetX = 0;
+  let suspended = false;
 
   function updatePopupPosition(): void {
-    if (!currentCard || !currentRange) return;
+    if (!currentCard || !currentRange || suspended) return;
 
     const rect = currentRange.getBoundingClientRect();
 
@@ -58,7 +74,7 @@ export function createPositionTracker(): PositionTracker {
     }
 
     currentCard.style.visibility = "visible";
-    const { left, top } = computePosition(rect);
+    const { left, top } = computePosition(rect, currentCard.offsetWidth || POPUP_WIDTH_EST, offsetX);
     currentCard.style.left = `${left}px`;
     currentCard.style.top = `${top}px`;
   }
@@ -88,8 +104,23 @@ export function createPositionTracker(): PositionTracker {
       window.removeEventListener("resize", onScrollOrResize);
       currentCard = null;
       currentRange = null;
+      offsetX = 0;
+      suspended = false;
     },
 
-    computeInitialPosition: computePosition,
+    computeInitialPosition: (rect: DOMRect, width?: number) => computePosition(rect, width),
+
+    anchorRect(): DOMRect | null {
+      return currentRange ? currentRange.getBoundingClientRect() : null;
+    },
+
+    setOffsetX(dx: number): void {
+      offsetX = dx;
+    },
+
+    suspend(on: boolean): void {
+      suspended = on;
+      if (!on) onScrollOrResize();
+    },
   };
 }

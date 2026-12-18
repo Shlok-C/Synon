@@ -26,6 +26,7 @@ import { storageGet } from "../shared/storage";
 import { isCommonWord } from "../common-words";
 import { buildPopupDOM } from "./popup-ui";
 import { createPopupStateManager, type PopupStateManager } from "./popup-state";
+import { attachResize, applySavedSize, applySavedHeight, type PopupSize } from "./resize";
 
 // Mirrors background.ts's "common" computation (word: itself; phrase: any word
 // common) so the Exact-Mode-off skip gate can be checked client-side, before
@@ -114,6 +115,18 @@ let currentHost: HTMLDivElement | null = null;
 let dismissedByClose = false;
 
 const positionTracker = createPositionTracker();
+
+// The user's resized popup size (chrome.storage.local, per device — the right
+// size depends on the screen). Cached so opening a popup never awaits storage.
+const POPUP_SIZE_KEY = "synonPopupSize";
+let cachedPopupSize: PopupSize = {};
+void storageGet<{ [POPUP_SIZE_KEY]?: PopupSize }>("local", [POPUP_SIZE_KEY])
+  .then((r) => { cachedPopupSize = r[POPUP_SIZE_KEY] ?? {}; });
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && POPUP_SIZE_KEY in changes) {
+    cachedPopupSize = (changes[POPUP_SIZE_KEY].newValue as PopupSize | undefined) ?? {};
+  }
+});
 let stateManager: PopupStateManager | null = null;
 let lastButtonActionTime = 0;
 let lastHandledSelection: { text: string; time: number } = { text: "", time: 0 };
@@ -296,7 +309,9 @@ function showPopup(range: Range, selectedText: string): void {
   stateManager = createPopupStateManager(elements);
 
   const rect = range.getBoundingClientRect();
-  const { left, top } = positionTracker.computeInitialPosition(rect);
+  const savedWidth = applySavedSize(elements.card, cachedPopupSize);
+  const { left, top } = positionTracker.computeInitialPosition(rect, savedWidth);
+  applySavedHeight(elements.card, cachedPopupSize, top);
   elements.card.style.left = `${left}px`;
   elements.card.style.top = `${top}px`;
 
@@ -304,6 +319,21 @@ function showPopup(range: Range, selectedText: string): void {
   currentHost = host;
   popupOpenedAt = Date.now();
   positionTracker.attach(elements.card, range);
+
+  attachResize(elements.card, elements.resizeHandles, {
+    tracker: positionTracker,
+    onActivity() { lastButtonActionTime = Date.now(); },
+    onEnd(changed) {
+      cachedPopupSize = { ...cachedPopupSize, ...changed };
+      try { void chrome.storage.local.set({ [POPUP_SIZE_KEY]: cachedPopupSize }).catch(() => {}); }
+      catch { /* extension context invalidated (reloaded) */ }
+    },
+    onReset() {
+      cachedPopupSize = {};
+      try { void chrome.storage.local.remove(POPUP_SIZE_KEY).catch(() => {}); }
+      catch { /* extension context invalidated (reloaded) */ }
+    },
+  });
 
   // Listen for text selection inside the popup (nested definitions)
   shadow.addEventListener("mouseup", (e: Event) => {
@@ -314,7 +344,7 @@ function showPopup(range: Range, selectedText: string): void {
 
     // Don't process selection when clicking interactive elements
     const target = e.target as HTMLElement;
-    if (target.closest?.("button")) return;
+    if (target.closest?.("button, .synon-resize")) return;
 
     handlePopupSelection(shadow);
   });
