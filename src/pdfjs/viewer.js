@@ -377,6 +377,11 @@ async function copyToClipboard(text) {
   const pageContainers = [];
   const renderedPages = new Set();
   const visiblePages = new Set();
+  // PDFPageProxy of every page rendered at least once (pdf.js caches these
+  // anyway), so its placeholder keeps the page's own size after eviction or a
+  // zoom instead of page 1's — mixed portrait/landscape PDFs otherwise change
+  // height above the reader and break rerender()'s scroll anchor.
+  const pageProxies = new Map();
   let observer = null;
 
   // --- Performance settings (overridable from the extension popup) ---
@@ -578,8 +583,15 @@ async function copyToClipboard(text) {
   function applyPlaceholderStyle(container, index) {
     container.innerHTML = "";
     container.className = "page-container page page-placeholder";
-    if (placeholderW) container.style.width = placeholderW;
-    if (placeholderH) container.style.height = placeholderH;
+    const known = pageProxies.get(index);
+    if (known) {
+      const size = snappedSize(known.getViewport({ scale: effectiveScale(), rotation }));
+      container.style.width = size.w;
+      container.style.height = size.h;
+    } else {
+      if (placeholderW) container.style.width = placeholderW;
+      if (placeholderH) container.style.height = placeholderH;
+    }
     container.textContent = "Page " + (index + 1);
   }
 
@@ -587,11 +599,15 @@ async function copyToClipboard(text) {
   // current scale/rotation, snapped to whole device pixels.
   async function computePlaceholderSize() {
     const firstPage = await pdf.getPage(1);
-    const defaultVp = firstPage.getViewport({ scale: effectiveScale(), rotation });
+    return snappedSize(firstPage.getViewport({ scale: effectiveScale(), rotation }));
+  }
+
+  // A viewport's CSS size snapped to whole device pixels (as renderPage sizes canvases).
+  function snappedSize(viewport) {
     const dpr = window.devicePixelRatio || 1;
     return {
-      w: (Math.ceil(defaultVp.width * dpr) / dpr) + "px",
-      h: (Math.ceil(defaultVp.height * dpr) / dpr) + "px",
+      w: (Math.ceil(viewport.width * dpr) / dpr) + "px",
+      h: (Math.ceil(viewport.height * dpr) / dpr) + "px",
     };
   }
 
@@ -661,6 +677,7 @@ async function copyToClipboard(text) {
     const container = pageContainers[index];
     const pageNum = index + 1;
     const page = await pdf.getPage(pageNum);
+    pageProxies.set(index, page);
     const vpScale = effectiveScale();
     const viewport = page.getViewport({ scale: vpScale, rotation });
 
@@ -754,6 +771,7 @@ async function copyToClipboard(text) {
   async function initViewer() {
     viewerEl.innerHTML = "";
     pageContainers.length = 0;
+    pageProxies.clear();
     renderedPages.clear();
     visiblePages.clear();
     if (observer) observer.disconnect();
