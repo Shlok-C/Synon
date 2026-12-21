@@ -755,7 +755,10 @@ async function copyToClipboard(text) {
   // --- Free-canvas side margins ---
   const EDGE_VISIBLE = 50; // px of the page edge that stays visible at a pan extreme
 
+  let padWidth = 0; // the scroller width the current --side-pad was computed for
+
   function applyCanvasPadding() {
+    padWidth = viewerScrollEl.clientWidth;
     if (viewMode === "grid") {
       viewerEl.style.removeProperty("--side-pad");
       return;
@@ -802,23 +805,57 @@ async function copyToClipboard(text) {
     centerHorizontally();
   }
 
-  async function rerender() {
-    const scrollEl = viewerScrollEl;
-
-    // Anchor scroll to the currently visible page + offset within it
-    let anchorIndex = 0;
-    let anchorFraction = 0;
-    const scrollTop = scrollEl.scrollTop;
-    for (let i = 0; i < pageContainers.length; i++) {
+  // --- Scroll anchor: keeps the reader's spot across a zoom/rotate/relayout ---
+  // A point in the viewport (default: its centre) is pinned to the same spot
+  // on the same page: the page nearest it, the point's fraction across that
+  // page (unclamped, so a gutter/margin point works too) and its offset in
+  // the viewport. Fractions don't depend on scale, so the anchor survives any
+  // resize of the pages. Never recentre here: in two-page view the centre is
+  // the gutter, which threw a zoomed-in reader off their page.
+  function captureAnchor(focus) {
+    const sr = viewerScrollEl.getBoundingClientRect();
+    const x = focus ? focus.x : sr.left + viewerScrollEl.clientWidth / 2;
+    const y = focus ? focus.y : sr.top + viewerScrollEl.clientHeight / 2;
+    const candidates = visiblePages.size ? [...visiblePages] : pageContainers.map((_, i) => i);
+    let best = null;
+    let bestD = Infinity;
+    for (const i of candidates) {
       const c = pageContainers[i];
-      const cTop = c.offsetTop - viewerEl.offsetTop;
-      const cBottom = cTop + c.offsetHeight;
-      if (cBottom > scrollTop) {
-        anchorIndex = i;
-        anchorFraction = (scrollTop - cTop) / (c.offsetHeight || 1);
-        break;
+      if (!c) continue;
+      const r = c.getBoundingClientRect();
+      const dx = Math.max(r.left - x, 0, x - r.right);
+      const dy = Math.max(r.top - y, 0, y - r.bottom);
+      const d = dx * dx + dy * dy;
+      if (d < bestD) {
+        bestD = d;
+        best = { index: i, fx: (x - r.left) / (r.width || 1), fy: (y - r.top) / (r.height || 1), vx: x - sr.left, vy: y - sr.top };
       }
     }
+    return best;
+  }
+
+  function restoreAnchor(anchor) {
+    const c = anchor && pageContainers[anchor.index];
+    if (!c) return;
+    const sr = viewerScrollEl.getBoundingClientRect();
+    const r = c.getBoundingClientRect();
+    const x = r.left - sr.left + viewerScrollEl.scrollLeft + anchor.fx * r.width;
+    const y = r.top - sr.top + viewerScrollEl.scrollTop + anchor.fy * r.height;
+    viewerScrollEl.scrollTo(x - anchor.vx, y - anchor.vy);
+  }
+
+  // Overlapping rerenders (a Ctrl+wheel burst) share the first one's anchor,
+  // and only the latest one restores it: an anchor captured after an earlier
+  // rerender resized the pages but before its rAF scrolled would be wrong.
+  let pendingAnchor = null;
+  let rerenderGen = 0;
+
+  // focus: viewport point to keep fixed (the cursor for Ctrl+wheel); default
+  // the viewport centre. center: recentre horizontally (view-mode switches).
+  async function rerender({ focus = null, center = false, anchor: given = null } = {}) {
+    const anchor = given || pendingAnchor || captureAnchor(focus);
+    pendingAnchor = anchor;
+    const gen = ++rerenderGen;
 
     renderedPages.clear();
     visiblePages.clear();
@@ -838,15 +875,11 @@ async function copyToClipboard(text) {
     }
 
     requestAnimationFrame(() => {
+      if (gen !== rerenderGen) return;
+      pendingAnchor = null;
       applyCanvasPadding();
-      const left = (scrollEl.scrollWidth - scrollEl.clientWidth) / 2;
-      const anchor = pageContainers[anchorIndex];
-      if (anchor) {
-        const newTop = anchor.offsetTop - viewerEl.offsetTop;
-        scrollEl.scrollTo(left, newTop + anchorFraction * anchor.offsetHeight);
-      } else {
-        scrollEl.scrollLeft = left;
-      }
+      restoreAnchor(anchor);
+      if (center) centerHorizontally();
     });
 
     observer = createObserver();
@@ -854,16 +887,16 @@ async function copyToClipboard(text) {
   }
 
   // --- Zoom controls ---
-  function zoomIn() {
+  function zoomIn(focus = null) {
     if (scale >= SCALE_MAX) return;
     scale = Math.min(scale + SCALE_STEP, SCALE_MAX);
-    rerender();
+    rerender({ focus });
   }
 
-  function zoomOut() {
+  function zoomOut(focus = null) {
     if (scale <= SCALE_MIN) return;
     scale = Math.max(scale - SCALE_STEP, SCALE_MIN);
-    rerender();
+    rerender({ focus });
   }
 
   function resetZoom() {
@@ -881,8 +914,8 @@ async function copyToClipboard(text) {
     });
   }
 
-  zoomInBtn.addEventListener("click", zoomIn);
-  zoomOutBtn.addEventListener("click", zoomOut);
+  zoomInBtn.addEventListener("click", () => zoomIn());
+  zoomOutBtn.addEventListener("click", () => zoomOut());
   fitWidthBtn.addEventListener("click", fitWidth);
 
   // --- Page navigation ---
@@ -980,14 +1013,16 @@ async function copyToClipboard(text) {
   document.addEventListener("wheel", (e) => {
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      if (e.deltaY < 0) zoomIn();
-      else zoomOut();
+      // Zoom about the cursor when it's over the pages.
+      const focus = viewerScrollEl.contains(e.target) ? { x: e.clientX, y: e.clientY } : null;
+      if (e.deltaY < 0) zoomIn(focus);
+      else zoomOut(focus);
     }
   }, { passive: false });
 
   // --- Middle-mouse grab/pan ---
   let isPanning = false;
-  let panStartX = 0, panStartY = 0, panStartLeft = 0, panStartTop = 0;
+  let panLastX = 0, panLastY = 0;
 
   function endPan() {
     if (!isPanning) return;
@@ -999,28 +1034,48 @@ async function copyToClipboard(text) {
     if (e.button !== 1) return;
     e.preventDefault(); // suppress Chrome's native middle-click autoscroll
     isPanning = true;
-    panStartX = e.clientX;
-    panStartY = e.clientY;
-    panStartLeft = viewerScrollEl.scrollLeft;
-    panStartTop = viewerScrollEl.scrollTop;
+    panLastX = e.clientX;
+    panLastY = e.clientY;
     document.body.classList.add("panning");
   });
 
   document.addEventListener("mousemove", (e) => {
     if (!isPanning) return;
+    // Middle button no longer held: its mouseup was lost (released over
+    // browser UI, swallowed by autoscroll). Without this the pan stayed
+    // stuck and every plain mouse move dragged the view around.
+    if ((e.buttons & 4) === 0) {
+      endPan();
+      return;
+    }
     e.preventDefault();
-    viewerScrollEl.scrollLeft = panStartLeft - (e.clientX - panStartX);
-    viewerScrollEl.scrollTop = panStartTop - (e.clientY - panStartY);
+    // Relative to the previous move, not the drag's start, so a wheel
+    // scroll made mid-drag isn't undone by the next move.
+    viewerScrollEl.scrollBy(panLastX - e.clientX, panLastY - e.clientY);
+    panLastX = e.clientX;
+    panLastY = e.clientY;
   });
 
   document.addEventListener("mouseup", endPan);
   document.addEventListener("mouseleave", endPan);
   window.addEventListener("blur", endPan);
 
-  window.addEventListener("resize", () => {
+  // The scroller's width changes (window resize, sidebar toggle) resize the
+  // free-canvas side padding. Shift scrollLeft by the padding change, minus
+  // half the width change, so the content at the viewport centre stays put.
+  // (This used to recentre, throwing a two-page reader onto the gutter.)
+  new ResizeObserver(() => {
+    const w = viewerScrollEl.clientWidth;
+    if (!padWidth || w === padWidth) return;
+    const oldW = padWidth;
+    const oldPad = parseFloat(viewerEl.style.getPropertyValue("--side-pad")) || 0;
+    const left = viewerScrollEl.scrollLeft;
     applyCanvasPadding();
-    centerHorizontally();
-  });
+    if (viewMode !== "grid") {
+      const newPad = parseFloat(viewerEl.style.getPropertyValue("--side-pad")) || 0;
+      viewerScrollEl.scrollLeft = left + (newPad - oldPad) - (w - oldW) / 2;
+    }
+  }).observe(viewerScrollEl);
 
   // --- Sidebar tabs + toggle ---
   const sidebarTabEls = document.querySelectorAll("#sidebar-tabs .tab");
@@ -1553,8 +1608,11 @@ async function copyToClipboard(text) {
     viewMode = mode;
     // Not persisted — view mode is per-session only; new/reopened PDFs always
     // start single-page (see loadSettings()).
+    // Anchor on the old layout, then recentre: the old horizontal position
+    // means nothing in the new layout.
+    const anchor = captureAnchor(null);
     applyViewMode();
-    rerender();
+    rerender({ anchor, center: true });
   }
 
   // Click-to-zoom in grid mode
