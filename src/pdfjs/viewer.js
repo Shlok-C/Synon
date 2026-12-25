@@ -582,7 +582,7 @@ async function copyToClipboard(text) {
   // freshly creating containers and when evicting a previously-rendered page).
   function applyPlaceholderStyle(container, index) {
     container.innerHTML = "";
-    container._textLayer = null;
+    container._textLayer = container._findLayer = null;
     container.className = "page-container page page-placeholder";
     const known = pageProxies.get(index);
     if (known) {
@@ -686,7 +686,7 @@ async function copyToClipboard(text) {
     const viewport = page.getViewport({ scale: vpScale, rotation });
 
     container.innerHTML = "";
-    container._textLayer = null;
+    container._textLayer = container._findLayer = null;
     container.className = "page-container page";
 
     const dpr = window.devicePixelRatio || 1;
@@ -737,6 +737,7 @@ async function copyToClipboard(text) {
     await textLayer.render();
     if (canvas.isConnected) {
       container._textLayer = { layer: textLayer, div: textLayerDiv, marked: [] };
+      container._viewport = viewport;
       onTextLayerReady(index);
     }
 
@@ -797,6 +798,7 @@ async function copyToClipboard(text) {
     renderedPages.clear();
     visiblePages.clear();
     pageTextIndex.clear();
+    pageGlyphs.clear();
     if (observer) observer.disconnect();
 
     viewerEl.style.setProperty("--scale-factor", String(effectiveScale()));
@@ -1022,7 +1024,7 @@ async function copyToClipboard(text) {
 
   const FIND_CONCURRENCY = 6; // pages whose text is fetched at once during a search
 
-  // pageIndex -> { norm, normToRaw, itemStarts }. `raw` (not stored) is every
+  // pageIndex -> { raw, norm, normToRaw, itemStarts }. `raw` is every
   // text item's str in order, plus a space after an end-of-line item;
   // itemStarts[k] is where text item k (the k-th item with a str, i.e.
   // TextLayer's textDivs[k]) begins in it. `norm` is raw NFKC-normalized,
@@ -1057,7 +1059,7 @@ async function copyToClipboard(text) {
     const chars = [];
     const map = [];
     normalizeChars(raw, (c, i) => { chars.push(c); map.push(i); });
-    const entry = { norm: chars.join(""), normToRaw: Int32Array.from(map), itemStarts };
+    const entry = { raw, norm: chars.join(""), normToRaw: Int32Array.from(map), itemStarts };
     pageTextIndex.set(index, entry);
     return entry;
   }
@@ -1095,6 +1097,275 @@ async function copyToClipboard(text) {
     return out;
   }
 
+  // --- Exact highlight geometry ---
+  // A highlight wrapped inside a text-layer span lands where pdf.js's
+  // fallback font puts those characters: the span is drawn in sans-serif/serif
+  // and stretched by one scaleX to the PDF's total width, so a match far into
+  // a long span drifts off its word (and the box is the fallback's line box).
+  // Instead, each page's real glyph boxes are computed the way pdf.js's canvas
+  // renderer lays them out (its operator list: glyph widths + text state), in
+  // PDF space, so they hold at every zoom and rotation. Built once per page,
+  // lazily, only for pages with matches. null = couldn't align (vertical text,
+  // reordered RTL text...): that page falls back to span highlights.
+  const pageGlyphs = new Map();        // pageIndex -> { rawToBox, quads, cont } | null
+  const pageGlyphsPending = new Map(); // pageIndex -> Promise
+  const WS_RE = /\s/u;
+
+  function matMul(m1, m2) {
+    return [
+      m1[0] * m2[0] + m1[2] * m2[1], m1[1] * m2[0] + m1[3] * m2[1],
+      m1[0] * m2[2] + m1[2] * m2[3], m1[1] * m2[2] + m1[3] * m2[3],
+      m1[0] * m2[4] + m1[2] * m2[5] + m1[4], m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+    ];
+  }
+  function matApply(m, x, y) {
+    return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+  }
+
+  // Walks an operator list like CanvasGraphics does (save/restore/transform,
+  // form XObjects, groups, the text state and showText; the worker has already
+  // turned TJ/'/" into showText) and returns one entry per non-whitespace
+  // glyph character: { ch, box } with box an index into quads (4 page-space
+  // corners each). cont[box] = 1 when that glyph continues the previous one's
+  // line, so a match's boxes merge into one rectangle per line.
+  function layoutGlyphs(opList, commonObjs) {
+    const OPS = pdfjsLib.OPS;
+    const chars = [];
+    const quads = [];
+    const cont = [];
+    let st = {
+      ctm: [1, 0, 0, 1, 0, 0], tm: null, x: 0, y: 0, lineX: 0, lineY: 0, leading: 0,
+      cs: 0, ws: 0, hs: 1, rise: 0, font: null, size: 0, dir: 1, fm: [0.001, 0, 0, 0.001, 0, 0],
+    };
+    const stack = [];
+    let prev = null; // { ex, ey, ux, uy, em } of the last glyph: baseline end + direction
+    let inAnnotation = 0;
+
+    const setFont = (name, size) => {
+      const font = commonObjs.has(name) ? commonObjs.get(name) : null;
+      st.font = font;
+      st.fm = (font && font.fontMatrix) || [0.001, 0, 0, 0.001, 0, 0];
+      st.dir = size < 0 ? -1 : 1;
+      st.size = Math.abs(size);
+    };
+    const moveText = (x, y) => {
+      st.x = st.lineX += x;
+      st.y = st.lineY += y;
+    };
+
+    for (let i = 0; i < opList.fnArray.length; i++) {
+      const fn = opList.fnArray[i];
+      const args = opList.argsArray[i];
+      if (fn === OPS.beginAnnotation) { inAnnotation++; continue; }
+      if (fn === OPS.endAnnotation) { inAnnotation = Math.max(0, inAnnotation - 1); continue; }
+      if (inAnnotation) continue; // annotation text isn't in the page's text content
+      switch (fn) {
+        case OPS.save:
+          stack.push({ ...st });
+          break;
+        case OPS.restore:
+          if (stack.length) st = stack.pop();
+          break;
+        case OPS.transform:
+          st.ctm = matMul(st.ctm, args);
+          break;
+        case OPS.paintFormXObjectBegin:
+          stack.push({ ...st });
+          if (args[0]) st.ctm = matMul(st.ctm, args[0]);
+          break;
+        case OPS.paintFormXObjectEnd:
+          if (stack.length) st = stack.pop();
+          break;
+        case OPS.beginGroup:
+          stack.push({ ...st });
+          if (args[0] && args[0].matrix) st.ctm = matMul(st.ctm, args[0].matrix);
+          break;
+        case OPS.endGroup:
+          if (stack.length) st = stack.pop();
+          break;
+        case OPS.beginText:
+          st.tm = null;
+          st.x = st.lineX = st.y = st.lineY = 0;
+          break;
+        case OPS.setCharSpacing: st.cs = args[0]; break;
+        case OPS.setWordSpacing: st.ws = args[0]; break;
+        case OPS.setHScale: st.hs = args[0] / 100; break;
+        case OPS.setLeading: st.leading = -args[0]; break;
+        case OPS.setTextRise: st.rise = args[0]; break;
+        case OPS.setFont: setFont(args[0], args[1]); break;
+        case OPS.setGState:
+          for (const [key, value] of args[0] || []) if (key === "Font") setFont(value[0], value[1]);
+          break;
+        case OPS.moveText: moveText(args[0], args[1]); break;
+        case OPS.setLeadingMoveText: st.leading = args[1]; moveText(args[0], args[1]); break;
+        case OPS.nextLine: moveText(0, st.leading); break;
+        case OPS.setTextMatrix:
+          st.tm = args[0];
+          st.x = st.lineX = st.y = st.lineY = 0;
+          break;
+        case OPS.showText: {
+          const font = st.font;
+          if (!font || !st.size) break;
+          if (font.vertical) return null; // top-to-bottom text: not handled
+          const fs = st.size;
+          const hs = st.hs * st.dir;
+          const adv = fs * st.fm[0];
+          let asc = Number(font.ascent), desc = Number(font.descent);
+          if (!(asc >= 0.5 && asc <= 1.3)) asc = 0.8;
+          if (!(desc <= 0 && desc >= -0.6)) desc = -0.2;
+          const m = st.tm ? matMul(st.ctm, st.tm) : st.ctm;
+          const yb = st.y + st.rise + desc * fs;
+          const yt = st.y + st.rise + asc * fs;
+          const em = Math.hypot(m[2], m[3]) * fs || 1;
+          let x = 0;
+          for (const g of args[0]) {
+            if (typeof g === "number") {
+              x -= (g * fs) / 1000;
+              continue;
+            }
+            const spacing = ((g.isSpace ? st.ws : 0) + st.cs) * (font.isType3Font ? 1 : st.dir);
+            const w = g.width * adv;
+            const norm = (g.unicode || "").normalize("NFKC");
+            if (norm && !WS_RE.test(norm)) {
+              const x0 = st.x + x * hs;
+              const x1 = st.x + (x + w) * hs;
+              const p0 = matApply(m, x0, yb), p1 = matApply(m, x1, yb);
+              const p2 = matApply(m, x1, yt), p3 = matApply(m, x0, yt);
+              const s = matApply(m, x0, st.y + st.rise), e = matApply(m, x1, st.y + st.rise);
+              let c = 0;
+              if (prev) {
+                const dx = s[0] - prev.ex, dy = s[1] - prev.ey;
+                const along = dx * prev.ux + dy * prev.uy;
+                const perp = Math.abs(dy * prev.ux - dx * prev.uy);
+                c = perp < 0.3 * em && along > -0.3 * em && along < 1.5 * em ? 1 : 0;
+              }
+              const len = Math.hypot(e[0] - s[0], e[1] - s[1]);
+              const ux = len ? (e[0] - s[0]) / len : (prev ? prev.ux : 1);
+              const uy = len ? (e[1] - s[1]) / len : (prev ? prev.uy : 0);
+              prev = { ex: e[0], ey: e[1], ux, uy, em };
+              const box = quads.length;
+              quads.push([p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1]]);
+              cont.push(c);
+              for (const ch of norm) chars.push({ ch, box });
+            }
+            x += w + spacing;
+          }
+          st.x += x * hs;
+          break;
+        }
+      }
+    }
+    return { chars, quads, cont };
+  }
+
+  // Maps each non-whitespace character of the page's raw text to its glyph
+  // box. Both sides are in content-stream order and NFKC; glyphs pdf.js left
+  // out of the text (fake-bold duplicates, invisible marks) are skipped, and a
+  // base glyph + combining diacritic may make up one character. Too many
+  // misses means the two don't correspond: return null (span fallback).
+  function alignGlyphs(raw, layout) {
+    const { chars } = layout;
+    const rawToBox = new Int32Array(raw.length).fill(-1);
+    let gp = 0, total = 0, misses = 0;
+    for (let i = 0; i < raw.length;) {
+      const cp = raw.codePointAt(i);
+      const ch = String.fromCodePoint(cp);
+      const n = ch.length;
+      if (!WS_RE.test(ch)) {
+        total++;
+        let found = -1, step = 1;
+        for (let j = gp; j < chars.length && j < gp + 64; j++) {
+          if (chars[j].ch === ch) { found = j; break; }
+          if (j + 1 < chars.length && (chars[j].ch + chars[j + 1].ch).normalize("NFKC") === ch) { found = j; step = 2; break; }
+        }
+        if (found >= 0) {
+          for (let k = 0; k < n; k++) rawToBox[i + k] = chars[found].box;
+          gp = found + step;
+        } else {
+          misses++;
+        }
+      }
+      i += n;
+    }
+    if (!total || misses > Math.max(3, total * 0.02)) return null;
+    return { rawToBox, quads: layout.quads, cont: layout.cont };
+  }
+
+  async function buildPageGlyphs(index) {
+    const page = pageProxies.get(index) || (await pdf.getPage(index + 1));
+    const entry = await getPageText(index);
+    const opList = await page.getOperatorList();
+    const layout = layoutGlyphs(opList, page.commonObjs);
+    return layout ? alignGlyphs(entry.raw, layout) : null;
+  }
+
+  function ensurePageGlyphs(index) {
+    if (pageGlyphs.has(index) || pageGlyphsPending.has(index)) return;
+    // Repaints for whatever search is on screen when the boxes arrive (not
+    // the one that asked: a newer search's request returned early above).
+    const p = buildPageGlyphs(index).catch(() => null).then((g) => {
+      pageGlyphsPending.delete(index);
+      pageGlyphs.set(index, g);
+      if (!findQuery || !findMatches.has(index)) return;
+      highlightPage(index);
+      if (findScrollPending && findCurrent && findCurrent.page === index) goToCurrentMatch();
+    });
+    pageGlyphsPending.set(index, p);
+  }
+
+  // Draws a page's matches as boxes over the canvas: one per line of each
+  // match, from the union of its glyphs' corners in viewport coordinates.
+  function drawGlyphHighlights(index, ranges, g) {
+    const container = pageContainers[index];
+    const vp = container._viewport;
+    if (!vp) return;
+    let layer = container._findLayer;
+    if (!layer || !layer.isConnected) {
+      layer = document.createElement("div");
+      layer.className = "find-layer";
+      const tlDiv = container._textLayer && container._textLayer.div;
+      container.insertBefore(layer, tlDiv && tlDiv.parentNode === container ? tlDiv : null);
+      container._findLayer = layer;
+    }
+    layer.textContent = "";
+    const frag = document.createDocumentFragment();
+    ranges.forEach(([s, e], mi) => {
+      const selected = !!findCurrent && findCurrent.page === index && findCurrent.idx === mi;
+      let run = null;
+      let prevBox = -1;
+      const flush = () => {
+        if (!run) return;
+        const div = document.createElement("div");
+        div.className = selected ? "find-hl selected" : "find-hl";
+        div.style.left = run.l - 1 + "px";
+        div.style.top = run.t + "px";
+        div.style.width = run.r - run.l + 2 + "px";
+        div.style.height = run.b - run.t + "px";
+        frag.appendChild(div);
+        run = null;
+      };
+      for (let i = s; i < e; i++) {
+        const b = g.rawToBox[i];
+        if (b < 0 || b === prevBox) continue;
+        if (run && (b !== prevBox + 1 || !g.cont[b])) flush();
+        prevBox = b;
+        const q = g.quads[b];
+        for (let k = 0; k < 8; k += 2) {
+          const [vx, vy] = vp.convertToViewportPoint(q[k], q[k + 1]);
+          if (!run) run = { l: vx, r: vx, t: vy, b: vy };
+          else {
+            if (vx < run.l) run.l = vx;
+            if (vx > run.r) run.r = vx;
+            if (vy < run.t) run.t = vy;
+            if (vy > run.b) run.b = vy;
+          }
+        }
+      }
+      flush();
+    });
+    layer.appendChild(frag);
+  }
+
   let findQuery = "";          // normalized query of the search on screen ("" = none)
   let findGen = 0;             // bumps on every new search/close, cancelling the old scan
   let findDone = false;        // every page has been searched
@@ -1102,9 +1373,12 @@ async function copyToClipboard(text) {
   let findCurrent = null;      // { page, idx } of the selected match
   let findScrollPending = false; // scroll to the selected match once its page renders
 
-  // Puts back the text of every div this page's highlights split up.
+  // Removes a page's highlights: the overlay boxes, and the text of every div
+  // the span fallback split up.
   function clearPageHighlights(container) {
-    const tl = container && container._textLayer;
+    if (!container) return;
+    if (container._findLayer) container._findLayer.textContent = "";
+    const tl = container._textLayer;
     if (!tl || !tl.marked.length) return;
     const divs = tl.layer.textDivs;
     const strs = tl.layer.textContentItemsStr;
@@ -1116,17 +1390,31 @@ async function copyToClipboard(text) {
     for (const c of pageContainers) clearPageHighlights(c);
   }
 
-  // (Re)paints a rendered page's matches into its text layer: each matched
-  // stretch of a text div becomes a <span class="highlight appended">
-  // (pdf_viewer.css's find classes); a match can span several divs.
+  // (Re)paints a rendered page's matches: exact glyph boxes once they're
+  // known (built on first need, then repainted), else the span fallback.
   function highlightPage(index) {
     const container = pageContainers[index];
     const tl = container && container._textLayer;
     if (!tl) return;
     clearPageHighlights(container);
     const ranges = findQuery && findMatches.get(index);
+    if (!ranges || !pageTextIndex.has(index)) return;
+    if (!pageGlyphs.has(index)) {
+      ensurePageGlyphs(index);
+      return;
+    }
+    const g = pageGlyphs.get(index);
+    if (g) drawGlyphHighlights(index, ranges, g);
+    else highlightSpans(index, ranges);
+  }
+
+  // Fallback for pages whose glyphs couldn't be aligned: each matched stretch
+  // of a text div becomes a <span class="highlight appended"> (pdf_viewer.css's
+  // find classes). Positions follow pdf.js's fallback font, so they can drift.
+  function highlightSpans(index, ranges) {
+    const container = pageContainers[index];
+    const tl = container._textLayer;
     const entry = pageTextIndex.get(index);
-    if (!ranges || !entry) return;
     const divs = tl.layer.textDivs;
     const strs = tl.layer.textContentItemsStr;
     const starts = entry.itemStarts;
@@ -1189,14 +1477,15 @@ async function copyToClipboard(text) {
     if (!findCurrent) return;
     const container = pageContainers[findCurrent.page];
     if (!container) return;
-    const tl = container._textLayer;
-    const el = tl && tl.div.querySelector(".highlight.selected");
+    const el = container.querySelector(".find-hl.selected, .highlight.selected");
     if (el) {
       findScrollPending = false;
       scrollMatchIntoView(el);
       return;
     }
     findScrollPending = true;
+    // Rendered, glyph boxes still being built: ensurePageGlyphs scrolls when done.
+    if (container._textLayer && pageGlyphsPending.has(findCurrent.page)) return;
     container.scrollIntoView({ block: "center", inline: "nearest" });
   }
 

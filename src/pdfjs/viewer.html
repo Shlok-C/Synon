@@ -157,7 +157,17 @@
     #find-bar button:disabled { opacity: 0.4; cursor: default; }
     #find-bar button:disabled:hover { background: transparent; }
     #find-bar svg { width: 18px; height: 18px; fill: currentColor; pointer-events: none; }
-    /* Find matches in the text layer (classes from pdf_viewer.css). */
+    /* Find matches: exact glyph boxes drawn over the canvas (below the
+       transparent text layer, so selection is untouched). */
+    .find-layer { position: absolute; inset: 0; pointer-events: none; }
+    .find-hl {
+      position: absolute;
+      background: rgb(255 214 0 / 0.5);
+      mix-blend-mode: multiply;
+      border-radius: 2px;
+    }
+    .find-hl.selected { background: rgb(255 140 0 / 0.65); }
+    /* Span fallback for pages whose glyphs can't be aligned (pdf_viewer.css classes). */
     .textLayer .highlight {
       --highlight-bg-color: rgb(255 214 0 / 0.45);
       --highlight-selected-bg-color: rgb(255 128 0 / 0.6);
@@ -409,7 +419,7 @@
         margin: 0 !important;
       }
       .page-container canvas { max-width: 100% !important; height: auto !important; }
-      .textLayer { display: none !important; }
+      .textLayer, .find-layer { display: none !important; }
     }
   </style>
 </head>
