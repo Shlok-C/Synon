@@ -582,6 +582,7 @@ async function copyToClipboard(text) {
   // freshly creating containers and when evicting a previously-rendered page).
   function applyPlaceholderStyle(container, index) {
     container.innerHTML = "";
+    container._textLayer = null;
     container.className = "page-container page page-placeholder";
     const known = pageProxies.get(index);
     if (known) {
@@ -621,10 +622,13 @@ async function copyToClipboard(text) {
   }
 
   // Evict rendered pages farther than renderWindow from the current page.
+  // A visible page is never evicted: after an instant jump (find, outline)
+  // currentPage can lag the pages that just came into view, and an evicted
+  // page that stays in view gets no new intersection event to re-render it.
   function evictDistantPages() {
     const cur = currentPage - 1;
     for (const idx of [...renderedPages]) {
-      if (Math.abs(idx - cur) > renderWindow) resetToPlaceholder(idx);
+      if (Math.abs(idx - cur) > renderWindow && !visiblePages.has(idx)) resetToPlaceholder(idx);
     }
   }
 
@@ -682,6 +686,7 @@ async function copyToClipboard(text) {
     const viewport = page.getViewport({ scale: vpScale, rotation });
 
     container.innerHTML = "";
+    container._textLayer = null;
     container.className = "page-container page";
 
     const dpr = window.devicePixelRatio || 1;
@@ -716,6 +721,10 @@ async function copyToClipboard(text) {
     }
 
     const textContent = await page.getTextContent();
+    if (!pageTextIndex.has(index)) indexPageText(index, textContent.items);
+    // Evicted (or rerendered) while the text was being fetched: the canvas is
+    // gone, and a text layer appended now would land on the placeholder.
+    if (!canvas.isConnected) return;
     const textLayerDiv = document.createElement("div");
     textLayerDiv.className = "textLayer";
     container.appendChild(textLayerDiv);
@@ -726,6 +735,10 @@ async function copyToClipboard(text) {
       viewport,
     });
     await textLayer.render();
+    if (canvas.isConnected) {
+      container._textLayer = { layer: textLayer, div: textLayerDiv, marked: [] };
+      onTextLayerReady(index);
+    }
 
     // Free canvases for pages now far from the viewport.
     evictDistantPages();
@@ -734,13 +747,19 @@ async function copyToClipboard(text) {
   function createObserver() {
     return new IntersectionObserver(
       (entries) => {
+        // Track visibility first, so currentPage is current before any render
+        // (and its eviction pass) starts.
+        for (const entry of entries) {
+          const idx = parseInt(entry.target.getAttribute("data-page-number"), 10) - 1;
+          if (entry.isIntersecting) visiblePages.add(idx);
+          else visiblePages.delete(idx);
+        }
+        updateCurrentPage();
         for (const entry of entries) {
           const idx = parseInt(entry.target.getAttribute("data-page-number"), 10) - 1;
           if (entry.isIntersecting) {
-            visiblePages.add(idx);
             renderPage(idx);
           } else {
-            visiblePages.delete(idx);
             // Cancel a still-pending render for a page that scrolled away mid-render
             // (_renderTask is non-null only while a render is in flight).
             const c = pageContainers[idx];
@@ -777,6 +796,7 @@ async function copyToClipboard(text) {
     pageProxies.clear();
     renderedPages.clear();
     visiblePages.clear();
+    pageTextIndex.clear();
     if (observer) observer.disconnect();
 
     viewerEl.style.setProperty("--scale-factor", String(effectiveScale()));
@@ -983,9 +1003,356 @@ async function copyToClipboard(text) {
     rebuildThumbnails();
   });
 
+  // --- Find in document ---
+  // Chrome's own Ctrl+F only searches text that's in the DOM, and only the
+  // pages near the viewport have a text layer (renderPage builds it,
+  // evictDistantPages and rerender take it away). So the viewer searches its
+  // own per-page text index instead. The index is filled lazily: a page's
+  // text is extracted the first time a search reaches it (or when it renders,
+  // or the outline scan reads it), never at load, so streaming stays fast.
+  // Highlights are painted from the index whenever a page's text layer is
+  // built, so they survive eviction, zoom and rotate.
+  const findBarEl = document.getElementById("find-bar");
+  const findInputEl = document.getElementById("find-input");
+  const findCountEl = document.getElementById("find-count");
+  const findPrevBtn = document.getElementById("find-prev");
+  const findNextBtn = document.getElementById("find-next");
+  const findCloseBtn = document.getElementById("find-close");
+  const findBtn = document.getElementById("find-btn");
+
+  const FIND_CONCURRENCY = 6; // pages whose text is fetched at once during a search
+
+  // pageIndex -> { norm, normToRaw, itemStarts }. `raw` (not stored) is every
+  // text item's str in order, plus a space after an end-of-line item;
+  // itemStarts[k] is where text item k (the k-th item with a str, i.e.
+  // TextLayer's textDivs[k]) begins in it. `norm` is raw NFKC-normalized,
+  // lowercased, with whitespace runs collapsed to one space; normToRaw maps
+  // each norm char back to its raw position.
+  const pageTextIndex = new Map();
+  const pageTextPending = new Map();
+
+  function normalizeChars(raw, onChar) {
+    let prevSpace = true;
+    for (let i = 0; i < raw.length; i++) {
+      for (const c of raw[i].normalize("NFKC").toLowerCase()) {
+        if (c.trim() === "") {
+          if (!prevSpace) { onChar(" ", i); prevSpace = true; }
+        } else {
+          onChar(c, i);
+          prevSpace = false;
+        }
+      }
+    }
+  }
+
+  function indexPageText(index, items) {
+    const itemStarts = [];
+    let raw = "";
+    for (const it of items) {
+      if (it.str === undefined) continue;
+      itemStarts.push(raw.length);
+      raw += it.str;
+      if (it.hasEOL) raw += " ";
+    }
+    const chars = [];
+    const map = [];
+    normalizeChars(raw, (c, i) => { chars.push(c); map.push(i); });
+    const entry = { norm: chars.join(""), normToRaw: Int32Array.from(map), itemStarts };
+    pageTextIndex.set(index, entry);
+    return entry;
+  }
+
+  function getPageText(index) {
+    const known = pageTextIndex.get(index);
+    if (known) return Promise.resolve(known);
+    let pending = pageTextPending.get(index);
+    if (!pending) {
+      pending = (async () => {
+        const content = await (await pdf.getPage(index + 1)).getTextContent();
+        return pageTextIndex.get(index) || indexPageText(index, content.items);
+      })();
+      pageTextPending.set(index, pending);
+      pending.catch(() => {}).then(() => pageTextPending.delete(index));
+    }
+    return pending;
+  }
+
+  function normalizeQuery(text) {
+    let q = "";
+    normalizeChars(text, (c) => { q += c; });
+    return q.trim();
+  }
+
+  // Non-overlapping matches of q on one page, as [rawStart, rawEnd) ranges.
+  function matchPage(entry, q) {
+    const out = [];
+    const { norm, normToRaw } = entry;
+    let at = norm.indexOf(q);
+    while (at !== -1) {
+      out.push([normToRaw[at], normToRaw[at + q.length - 1] + 1]);
+      at = norm.indexOf(q, at + q.length);
+    }
+    return out;
+  }
+
+  let findQuery = "";          // normalized query of the search on screen ("" = none)
+  let findGen = 0;             // bumps on every new search/close, cancelling the old scan
+  let findDone = false;        // every page has been searched
+  const findMatches = new Map(); // pageIndex -> [[rawStart, rawEnd], ...]
+  let findCurrent = null;      // { page, idx } of the selected match
+  let findScrollPending = false; // scroll to the selected match once its page renders
+
+  // Puts back the text of every div this page's highlights split up.
+  function clearPageHighlights(container) {
+    const tl = container && container._textLayer;
+    if (!tl || !tl.marked.length) return;
+    const divs = tl.layer.textDivs;
+    const strs = tl.layer.textContentItemsStr;
+    for (const k of tl.marked) if (divs[k]) divs[k].textContent = strs[k];
+    tl.marked = [];
+  }
+
+  function clearAllHighlights() {
+    for (const c of pageContainers) clearPageHighlights(c);
+  }
+
+  // (Re)paints a rendered page's matches into its text layer: each matched
+  // stretch of a text div becomes a <span class="highlight appended">
+  // (pdf_viewer.css's find classes); a match can span several divs.
+  function highlightPage(index) {
+    const container = pageContainers[index];
+    const tl = container && container._textLayer;
+    if (!tl) return;
+    clearPageHighlights(container);
+    const ranges = findQuery && findMatches.get(index);
+    const entry = pageTextIndex.get(index);
+    if (!ranges || !entry) return;
+    const divs = tl.layer.textDivs;
+    const strs = tl.layer.textContentItemsStr;
+    const starts = entry.itemStarts;
+    if (strs.length !== starts.length) return; // text layer and index disagree; don't guess
+
+    const perDiv = new Map(); // div index -> [[from, to, selected], ...]
+    ranges.forEach(([s, e], mi) => {
+      const selected = !!findCurrent && findCurrent.page === index && findCurrent.idx === mi;
+      // Last item starting at or before s.
+      let lo = 0, hi = starts.length - 1, k = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (starts[mid] <= s) { k = mid; lo = mid + 1; } else hi = mid - 1;
+      }
+      for (; k < starts.length && starts[k] < e; k++) {
+        const a = Math.max(s - starts[k], 0);
+        const b = Math.min(e - starts[k], strs[k].length);
+        if (b <= a) continue;
+        if (!perDiv.has(k)) perDiv.set(k, []);
+        perDiv.get(k).push([a, b, selected]);
+      }
+    });
+
+    for (const [k, parts] of perDiv) {
+      const div = divs[k];
+      if (!div) continue;
+      const str = strs[k];
+      div.textContent = "";
+      let pos = 0;
+      for (const [a, b, selected] of parts) {
+        if (a > pos) div.append(str.slice(pos, a));
+        const span = document.createElement("span");
+        span.className = selected ? "highlight appended selected" : "highlight appended";
+        span.textContent = str.slice(a, b);
+        div.append(span);
+        pos = b;
+      }
+      if (pos < str.length) div.append(str.slice(pos));
+      tl.marked.push(k);
+    }
+  }
+
+  // Called by renderPage once a page's text layer exists.
+  function onTextLayerReady(index) {
+    if (!findQuery || !findMatches.has(index)) return;
+    highlightPage(index);
+    if (findScrollPending && findCurrent && findCurrent.page === index) goToCurrentMatch();
+  }
+
+  function scrollMatchIntoView(el) {
+    const r = el.getBoundingClientRect();
+    const sr = viewerScrollEl.getBoundingClientRect();
+    if (r.top >= sr.top && r.bottom <= sr.bottom && r.left >= sr.left && r.right <= sr.right) return;
+    el.scrollIntoView({ block: "center", inline: "nearest" });
+  }
+
+  // Shows the selected match. If its page isn't rendered, scrolls the page in
+  // (which renders it); onTextLayerReady then finishes the job.
+  function goToCurrentMatch() {
+    if (!findCurrent) return;
+    const container = pageContainers[findCurrent.page];
+    if (!container) return;
+    const tl = container._textLayer;
+    const el = tl && tl.div.querySelector(".highlight.selected");
+    if (el) {
+      findScrollPending = false;
+      scrollMatchIntoView(el);
+      return;
+    }
+    findScrollPending = true;
+    container.scrollIntoView({ block: "center", inline: "nearest" });
+  }
+
+  function updateFindCount() {
+    let total = 0;
+    let ordinal = 0;
+    for (const [page, m] of findMatches) {
+      total += m.length;
+      if (findCurrent && page < findCurrent.page) ordinal += m.length;
+    }
+    if (findCurrent) ordinal += findCurrent.idx + 1;
+    let text = "";
+    if (findQuery) {
+      if (total) text = ordinal + " of " + total + (findDone ? "" : "+");
+      else text = findDone ? "No results" : "Searching…";
+    }
+    findCountEl.textContent = text;
+    findInputEl.classList.toggle("no-match", !!findQuery && findDone && total === 0);
+    findPrevBtn.disabled = findNextBtn.disabled = total === 0;
+  }
+
+  function resetFind() {
+    findGen++;
+    clearAllHighlights();
+    findMatches.clear();
+    findCurrent = null;
+    findScrollPending = false;
+    findDone = false;
+    findQuery = "";
+  }
+
+  // Searches every page, starting from the current one and wrapping, so the
+  // first match selected is the next one after where the reader is. Page text
+  // is fetched FIND_CONCURRENCY pages at a time; results stream into the count.
+  async function runFind(text) {
+    resetFind();
+    const gen = findGen;
+    findQuery = normalizeQuery(text);
+    updateFindCount();
+    if (!findQuery || !pdf) return;
+    const n = totalPages;
+    const start = Math.max(0, currentPage - 1);
+    const queue = [];
+    let next = 0;
+    for (let k = 0; k < n; k++) {
+      while (queue.length < FIND_CONCURRENCY && next < n) {
+        const i = (start + next++) % n;
+        queue.push(getPageText(i).then((entry) => ({ i, entry }), () => ({ i, entry: null })));
+      }
+      const { i, entry } = await queue.shift();
+      if (gen !== findGen) return;
+      const m = entry ? matchPage(entry, findQuery) : [];
+      if (m.length) {
+        findMatches.set(i, m);
+        if (!findCurrent) {
+          findCurrent = { page: i, idx: 0 };
+          highlightPage(i);
+          goToCurrentMatch();
+        } else {
+          highlightPage(i);
+        }
+      }
+      if (k % 8 === 7) {
+        updateFindCount();
+        await new Promise((r) => setTimeout(r));
+        if (gen !== findGen) return;
+      }
+    }
+    findDone = true;
+    updateFindCount();
+  }
+
+  function stepFind(dir) {
+    if (!findCurrent) return;
+    const prev = findCurrent;
+    let { page, idx } = prev;
+    idx += dir;
+    if (idx < 0 || idx >= findMatches.get(page).length) {
+      const pages = [...findMatches.keys()].sort((a, b) => a - b);
+      const pi = pages.indexOf(page);
+      page = pages[(pi + dir + pages.length) % pages.length];
+      idx = dir > 0 ? 0 : findMatches.get(page).length - 1;
+    }
+    findCurrent = { page, idx };
+    if (prev.page !== page) highlightPage(prev.page);
+    highlightPage(page);
+    goToCurrentMatch();
+    updateFindCount();
+  }
+
+  let findDebounce = null;
+  function flushFindInput() {
+    if (!findDebounce) return false;
+    clearTimeout(findDebounce);
+    findDebounce = null;
+    runFind(findInputEl.value);
+    return true;
+  }
+
+  function openFind() {
+    findBarEl.hidden = false;
+    findInputEl.focus();
+    findInputEl.select();
+    if (findInputEl.value && !findQuery) runFind(findInputEl.value);
+  }
+
+  function closeFind() {
+    if (findDebounce) { clearTimeout(findDebounce); findDebounce = null; }
+    resetFind();
+    updateFindCount();
+    findBarEl.hidden = true;
+    if (document.activeElement === findInputEl) findInputEl.blur();
+  }
+
+  findInputEl.addEventListener("input", () => {
+    if (findDebounce) clearTimeout(findDebounce);
+    findDebounce = setTimeout(() => {
+      findDebounce = null;
+      runFind(findInputEl.value);
+    }, 150);
+  });
+  findInputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      // Enter right after typing runs the search instead of skipping a match.
+      if (!flushFindInput()) stepFind(e.shiftKey ? -1 : 1);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeFind();
+    }
+  });
+  findPrevBtn.addEventListener("click", () => { flushFindInput() || stepFind(-1); });
+  findNextBtn.addEventListener("click", () => { flushFindInput() || stepFind(1); });
+  findCloseBtn.addEventListener("click", closeFind);
+  findBtn.addEventListener("click", () => (findBarEl.hidden ? openFind() : closeFind()));
+
   // --- Keyboard / wheel zoom ---
   document.addEventListener("keydown", (e) => {
     const target = e.target;
+    // Find: Ctrl/Cmd+F opens Synon's find bar instead of Chrome's, which can
+    // only see the few pages that are rendered. F3 / Ctrl+G step through matches.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      openFind();
+      return;
+    }
+    if (e.key === "F3" || ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "g")) {
+      e.preventDefault();
+      if (findQuery) stepFind(e.shiftKey ? -1 : 1);
+      else openFind();
+      return;
+    }
+    if (e.key === "Escape" && !findBarEl.hidden && !e.defaultPrevented) {
+      closeFind();
+      return;
+    }
     if (target === pageInputEl) return;
     // Ctrl+Left/Right switches tabs — mirrors content/index.ts, since content
     // scripts don't run on this extension page. Text fields keep word-jumping.
@@ -1320,6 +1687,7 @@ async function copyToClipboard(text) {
       const viewport = page.getViewport({ scale: 1 });
       const pageHeight = viewport.height;
       const content = await page.getTextContent();
+      if (pdfDoc === pdf && !pageTextIndex.has(i)) indexPageText(i, content.items); // shared with find
       const raw = mergeLineFragments(content.items, i);
       const toc = detectTocPage(raw);
       pageRuns.push(raw.map((r) => ({
